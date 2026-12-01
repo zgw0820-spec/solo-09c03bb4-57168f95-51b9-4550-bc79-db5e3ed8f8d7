@@ -16,6 +16,11 @@ flowing after GPUs are added or removed mid-training**.
 | Switch resumes from the first unconfirmed batch | Switching re-shards the same slot sequence for the new rank count; progress and digest are untouched. |
 | No regeneration of the whole round on switch | Only `process_count` and `generation` change; `order_blob` is never rewritten. |
 | Late acks from old process groups are rejected | Every ack carries a `generation`; anything stale gets `409 stale_generation` and progress is unchanged. |
+| A question sample traces to every step that trained it | Each whole-step confirmation appends one `sample_step_records` row per real sample (step, generation, process count, rank) inside the same transaction as the progress bump. |
+| Partial confirms and padding leave no trace | Rows are inserted only when the last required rank acks; `null` padding slots never train and are skipped. Re-reporting a finished step returns early and adds nothing. |
+| The group that *completes* a step is the group on record | Mid-round switches only change later rows; a step finished after a switch is recorded with the new generation/process count. Reset keeps history — re-running the same step appends a fresh row instead of replacing it. |
+| Auditing never blocks training | Trace lookups use a dedicated read connection (WAL) and the `(run_id, round_no, sample_id, id)` index: no round-order scan, and confirmations keep advancing while queries run. |
+| Audit history survives restarts | The trail lives in the same SQLite database (`sampler-data` volume); only steps confirmed **after this feature was enabled** have rows — the console states this explicitly. |
 
 ## Layout
 
@@ -28,6 +33,7 @@ app/
 tests/
   test_engine.py   unit tests
   test_api.py      API contract tests (FastAPI TestClient)
+  test_trace.py    sample->step audit-trail tests (incl. switch/reset/restart/concurrency)
   demo_flow.py     end-to-end script against a live server
 Dockerfile, docker-compose.yml, requirements.txt
 ```
@@ -70,6 +76,11 @@ python3 tests/demo_flow.py http://127.0.0.1:8000   # needs a running server
    and the next prefetch is re-cut for the new rank count from the same order.
 5. **下一轮** is enabled once every step is confirmed; **重置进度** rewinds the
    demo.
+6. In **问题样本追溯**, query by run id, round and sample id (or click any id in
+   the order preview). The result lists every whole-step confirmation's step
+   number, generation, completing process group and rank. Partial confirms and
+   padding are absent; a reset re-run shows up as an additional row. The panel
+   notes that only steps confirmed after the feature was enabled are covered.
 
 ## Simulating a process-group change from code
 
@@ -102,5 +113,6 @@ GET  /api/runs/{id}/plan?start_step=1&num_steps=1
 | GET | `/api/runs/{id}/order?offset=&limit=` | paginated whole-round order |
 | POST | `/api/runs/{id}/switch` | change process count (new generation) |
 | POST | `/api/runs/{id}/confirm` | one rank acknowledges one step |
+| GET | `/api/runs/{id}/trace?round_no=&sample_id=` | every whole-step confirmation that trained one sample |
 | POST | `/api/runs/{id}/next-round` | start the next round when complete |
-| POST | `/api/runs/{id}/reset` | demo helper: rewind progress |
+| POST | `/api/runs/{id}/reset` | demo helper: rewind progress (audit history is kept) |

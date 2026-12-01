@@ -59,6 +59,33 @@ CREATE TABLE IF NOT EXISTS step_acks (
     created_at REAL    NOT NULL,
     PRIMARY KEY (run_id, round_no, generation, step, rank)
 );
+
+-- Append-only audit trail: one row per *real* sample each time a whole step
+-- reaches full confirmation.  Rows are never updated or deleted:
+--   * partial confirmations insert nothing (a step is recorded only when the
+--     last required rank acks inside the same transaction as the progress bump),
+--   * padding slots (sample_id IS NULL in the plan) never train and are skipped,
+--   * re-reporting an already confirmed step returns early, so no row is added,
+--   * reset keeps history; re-running the same step appends fresh rows whose
+--     generation identifies the new attempt,
+--   * generation/process_count/rank describe the process group that *completed*
+--     the step, which may differ from the group that started the round.
+CREATE TABLE IF NOT EXISTS sample_step_records (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id        TEXT    NOT NULL,
+    round_no      INTEGER NOT NULL,
+    step          INTEGER NOT NULL,
+    generation    INTEGER NOT NULL,
+    process_count INTEGER NOT NULL,
+    rank          INTEGER NOT NULL,
+    sample_id     INTEGER NOT NULL,
+    confirmed_at  REAL    NOT NULL
+);
+
+-- Point lookups for one (run, round, sample) triple never scan the round:
+-- the query is served straight from this index.
+CREATE INDEX IF NOT EXISTS idx_sample_step_records_lookup
+    ON sample_step_records (run_id, round_no, sample_id, id);
 """
 
 
@@ -109,29 +136,59 @@ def _seed_value(text: str) -> int | str:
 class Store:
     def __init__(self, path: str):
         self.path = path
-        self._lock = threading.RLock()
+        # Writes are serialised by _write_lock; trace queries use a separate
+        # read-only-ish connection under _read_lock so a long audit query never
+        # blocks (and is never blocked by) an in-flight step confirmation.
+        self._write_lock = threading.RLock()
+        self._read_lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._read_conn: sqlite3.Connection | None = None
 
     def _connection(self) -> sqlite3.Connection:
-        """Open the database on first use so importing never touches disk."""
+        """Open the writer database connection on first use (no disk at import)."""
         if self._conn is None:
-            directory = os.path.dirname(os.path.abspath(self.path))
-            os.makedirs(directory, exist_ok=True)
-            conn = sqlite3.connect(
-                self.path, check_same_thread=False, isolation_level=None, timeout=30
-            )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.executescript(SCHEMA)
-            self._conn = conn
+            with self._write_lock:
+                if self._conn is None:
+                    directory = os.path.dirname(os.path.abspath(self.path))
+                    os.makedirs(directory, exist_ok=True)
+                    conn = sqlite3.connect(
+                        self.path, check_same_thread=False,
+                        isolation_level=None, timeout=30,
+                    )
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    conn.executescript(SCHEMA)
+                    self._conn = conn
         return self._conn
+
+    def _reader(self) -> sqlite3.Connection:
+        """Separate connection for audit/trace reads.
+
+        Under WAL this connection can read committed data while the writer holds
+        an open ``BEGIN IMMEDIATE`` transaction, so trace queries do not block
+        training-step confirmations.
+        """
+        if self._read_conn is None:
+            # Make sure the schema exists first; the writer also creates the file.
+            self._connection()
+            with self._read_lock:
+                if self._read_conn is None:
+                    conn = sqlite3.connect(
+                        self.path, check_same_thread=False,
+                        isolation_level=None, timeout=30,
+                    )
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA query_only = ON")
+                    conn.execute("PRAGMA busy_timeout = 30000")
+                    self._read_conn = conn
+        return self._read_conn
 
     # ------------------------------------------------------------------ utils
     @contextmanager
     def txn(self):
-        with self._lock:
+        with self._write_lock:
             conn = self._connection()
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -144,8 +201,15 @@ class Store:
 
     @contextmanager
     def read(self):
-        with self._lock:
+        """Read on the writer connection (sees this process's uncommitted txns)."""
+        with self._write_lock:
             yield self._connection()
+
+    @contextmanager
+    def audit_read(self):
+        """Read on the standalone connection without taking the write lock."""
+        with self._read_lock:
+            yield self._reader()
 
     # ------------------------------------------------------------------ reads
     def _run(self, conn, run_id: str) -> RunRow:
@@ -193,6 +257,64 @@ class Store:
                 (run_id, round_no, generation, step),
             ).fetchall()
         return {r["rank"]: json.loads(r["samples"]) for r in rows}
+
+    # --------------------------------------------------- sample -> step tracing
+    def trace_sample(
+        self, run_id: str, round_no: int, sample_id: int
+    ) -> dict:
+        """Every whole-step confirmation that trained ``sample_id``.
+
+        Served from the standalone read connection through the
+        ``(run_id, round_no, sample_id, id)`` index: locating one sample never
+        decodes or scans that round's full order, and the write lock is not
+        taken, so confirmations keep working while a query runs.
+        """
+        with self.audit_read() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM runs WHERE id = ?", (run_id,)
+            ).fetchone():
+                raise StoreError(f"unknown run {run_id}", 404, "not_found")
+            if round_no < 0:
+                raise StoreError("round_no must be >= 0", 422, "invalid_request")
+            rnd_row = conn.execute(
+                "SELECT total_samples FROM rounds WHERE run_id=? AND round_no=?",
+                (run_id, round_no),
+            ).fetchone()
+            if rnd_row is None:
+                raise StoreError(
+                    f"unknown round {round_no} for run {run_id}", 404, "not_found"
+                )
+            if sample_id < 0 or sample_id >= rnd_row["total_samples"]:
+                raise StoreError(
+                    f"sample_id {sample_id} outside round {round_no} "
+                    f"(0..{rnd_row['total_samples'] - 1})",
+                    422,
+                    "invalid_request",
+                )
+            rows = conn.execute(
+                "SELECT step, generation, process_count, rank, confirmed_at "
+                "FROM sample_step_records "
+                "WHERE run_id=? AND round_no=? AND sample_id=? "
+                "ORDER BY id ASC",
+                (run_id, round_no, sample_id),
+            ).fetchall()
+        return {
+            "run_id": run_id,
+            "round_no": round_no,
+            "sample_id": sample_id,
+            # Each row corresponds to one completed whole-step confirmation;
+            # reset + re-run appends additional rows instead of replacing them.
+            "records": [
+                {
+                    "step": r["step"],
+                    "generation": r["generation"],
+                    "process_count": r["process_count"],
+                    "rank": r["rank"],
+                    "confirmed_at": r["confirmed_at"],
+                }
+                for r in rows
+            ],
+        }
 
     # ----------------------------------------------------------------- writes
     def create_run(
@@ -392,6 +514,36 @@ class Store:
                     "missing_ranks": missing,
                     "message": f"waiting for rank(s) {missing}",
                 }
+            # Whole-step confirmation: the audit trail must take effect together
+            # with the progress bump (same transaction).  Only real samples are
+            # recorded; padding slots (None) never train.  The recorded group is
+            # exactly the one completing this confirmation.
+            confirmed_at = time.time()
+            trace_rows = []
+            for rank in range(run.process_count):
+                for sample_id in engine.rank_samples(
+                    order, rnd.global_batch, run.process_count, step, rank
+                ):
+                    if sample_id is None:
+                        continue
+                    trace_rows.append(
+                        (
+                            run_id,
+                            round_no,
+                            step,
+                            run.generation,
+                            run.process_count,
+                            rank,
+                            int(sample_id),
+                            confirmed_at,
+                        )
+                    )
+            conn.executemany(
+                "INSERT INTO sample_step_records "
+                "(run_id,round_no,step,generation,process_count,rank,sample_id,"
+                "confirmed_at) VALUES (?,?,?,?,?,?,?,?)",
+                trace_rows,
+            )
             conn.execute(
                 "UPDATE rounds SET confirmed_steps = ? WHERE run_id=? AND round_no=?",
                 (step + 1, run_id, round_no),
@@ -405,6 +557,7 @@ class Store:
                 "status": "advanced",
                 "confirmed_steps": confirmed,
                 "message": f"step {step} fully confirmed",
+                "trace_records": len(trace_rows),
             }
 
     def reset_run(self, run_id: str) -> RunRow:

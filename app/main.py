@@ -213,6 +213,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def reset(run_id: str) -> dict[str, Any]:
         return _run_payload(store.reset_run(run_id))
 
+    @app.get("/api/runs/{run_id}/trace")
+    def trace_sample(run_id: str, round_no: int, sample_id: int) -> dict[str, Any]:
+        """Trace one question sample to every whole step that trained it."""
+        return store.trace_sample(run_id, round_no, sample_id)
+
     # --------------------------------------------------------------------- ui
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:

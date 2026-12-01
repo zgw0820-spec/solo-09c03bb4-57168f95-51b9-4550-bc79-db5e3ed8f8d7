@@ -76,6 +76,38 @@ st, body = call(f"/api/runs/{rid}/confirm", "POST",
                 {"generation": 2, "process_count": 4, "step": 3, "rank": 0})
 show("step 3 early", st, body)
 
+print("\n== 8b. audit trace: question sample -> training steps ==")
+st, plan0 = call(f"/api/runs/{rid}/plan?start_step=0&num_steps=1")
+sample0 = next(s for rk in plan0["steps"][0]["ranks"]
+               for s in rk["samples"] if s is not None)
+st, traced0 = call(f"/api/runs/{rid}/trace?round_no=0&sample_id={sample0}")
+print(f"  sample {sample0} (step 0, old 2-process group): "
+      f"{[(r['step'], r['generation'], r['process_count'], r['rank']) for r in traced0['records']]}")
+sample1 = next(s for rk in plan["steps"][0]["ranks"]
+               for s in rk["samples"] if s is not None)
+st, traced1 = call(f"/api/runs/{rid}/trace?round_no=0&sample_id={sample1}")
+r1 = traced1["records"][0]
+print(f"  sample {sample1} (step 1, completed after switch): "
+      f"step={r1['step']} generation={r1['generation']} "
+      f"process_count={r1['process_count']} rank={r1['rank']}")
+assert r1["generation"] == 2 and r1["process_count"] == 4, "trace must name the completing group"
+
+print("\n== 8c. reset keeps history; re-running the same step appends a record ==")
+st, run = call(f"/api/runs/{rid}/reset", "POST")
+show("reset", st, run)
+st, before = call(f"/api/runs/{rid}/trace?round_no=0&sample_id={sample0}")
+print(f"  old record for sample {sample0} survives reset: "
+      f"{len(before['records'])} row(s), gen {before['records'][0]['generation']}")
+st, runnow = call(f"/api/runs/{rid}")
+gen, pc = runnow["generation"], runnow["process_count"]
+for rank in range(pc):
+    call(f"/api/runs/{rid}/confirm", "POST",
+         {"generation": gen, "process_count": pc, "step": 0, "rank": rank})
+st, after = call(f"/api/runs/{rid}/trace?round_no=0&sample_id={sample0}")
+gens = [r["generation"] for r in after["records"]]
+print(f"  after re-confirming step 0 under gen {gen}, generations = {gens}")
+assert gens == [1, gen], "reset re-run must append, not replace"
+
 print("\n== 9. finish the round, then open the next one ==")
 st, run = call(f"/api/runs/{rid}")
 for step in range(run["confirmed_steps"], run["steps_total"]):
@@ -89,6 +121,13 @@ st, nxt = call(f"/api/runs/{rid}/next-round", "POST")
 show("next round", st, nxt)
 print(f"  new round digest {nxt['order_digest'][:12]}… "
       f"(differs from old: {nxt['order_digest'] != run['order_digest']})")
+
+print("\n== 9b. trace is keyed per round; round-1 lookup starts empty ==")
+st, empty_r1 = call(f"/api/runs/{rid}/trace?round_no=1&sample_id={sample0}")
+print(f"  sample {sample0} in round 1 before any confirm: {empty_r1['records']}")
+assert empty_r1["records"] == []
+st, still_r0 = call(f"/api/runs/{rid}/trace?round_no=0&sample_id={sample0}")
+print(f"  same sample in round 0 still has {len(still_r0['records'])} historical record(s)")
 
 print("\n== 10. full order contains every id exactly once ==")
 seen, off = [], 0

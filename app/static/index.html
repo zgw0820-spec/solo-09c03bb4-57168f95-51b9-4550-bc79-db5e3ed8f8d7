@@ -86,6 +86,8 @@
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
   .empty { padding: 26px; text-align: center; color: var(--muted); font-size: 13px; }
+  .clickable-id { cursor: pointer; color: var(--accent); text-decoration: underline dotted; }
+  .clickable-id:hover { color: #9db2ff; }
 </style>
 </head>
 <body>
@@ -173,6 +175,44 @@
           <thead><tr><th style="width:80px">位置</th><th>样本编号</th></tr></thead>
           <tbody></tbody>
         </table>
+      </div>
+      <div class="hint">点击任一编号可直接追溯它被哪些已完成的训练步使用。</div>
+    </div>
+
+    <div class="card">
+      <div class="flex">
+        <h2 style="margin:0">问题样本追溯（样本 → 训练步）</h2>
+        <span class="tag wait">仅整步确认留痕</span>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <div>
+          <label for="traceRun">任务号（run id）</label>
+          <input id="traceRun" type="text" placeholder="载入轮次后自动填入" />
+        </div>
+        <div style="max-width:130px">
+          <label for="traceRound">轮次</label>
+          <input id="traceRound" type="number" min="0" value="0" />
+        </div>
+        <div style="max-width:150px">
+          <label for="traceSample">样本编号</label>
+          <input id="traceSample" type="number" min="0" placeholder="如 17" />
+        </div>
+        <div style="flex:0 0 auto; align-self:flex-end">
+          <button class="primary" id="traceBtn">查询</button>
+        </div>
+      </div>
+      <div class="hint">
+        按任务号、轮次和样本编号点查索引，无需扫整轮样本；查询期间训练步仍可正常确认。
+        <b>追溯记录仅覆盖本功能启用后完成整步确认的步</b>，启用前已完成的步无记录。
+      </div>
+      <div class="scroll" style="margin-top:12px; max-height:300px">
+        <table id="traceTable">
+          <thead>
+            <tr><th>步号</th><th>世代 generation</th><th>完成该步的进程组</th><th>rank</th><th>确认时间</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <div class="empty" id="traceEmpty">输入样本编号后查询；重置后重跑同一步会另记一笔并保留旧记录。</div>
       </div>
     </div>
   </section>
@@ -266,6 +306,8 @@ function renderRun() {
   $("ackBtn").disabled = r.round_complete;
   $("nextRoundBtn").disabled = !r.round_complete;
   $("resetBtn").disabled = false;
+  $("traceRun").value = r.run_id;
+  $("traceRound").value = r.current_round;
 }
 
 async function loadPlan() {
@@ -317,7 +359,9 @@ async function loadOrder() {
   tbody.innerHTML = "";
   o.samples.forEach((v, i) => {
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td class="mono muted">${i}</td><td class="mono">${v}</td>`;
+    tr.innerHTML =
+      `<td class="mono muted">${i}</td>` +
+      `<td class="mono"><span class="clickable-id" data-sample="${v}" title="点击追溯样本 ${v}">${v}</span></td>`;
     tbody.appendChild(tr);
   });
   $("orderMeta").textContent =
@@ -440,6 +484,62 @@ $("prefetchBtn").addEventListener("click", prefetch);
 $("ackBtn").addEventListener("click", ackStep);
 $("nextRoundBtn").addEventListener("click", nextRound);
 $("resetBtn").addEventListener("click", resetRun);
+
+// ---------------------------------------------------------------- sample trace
+function fmtTime(ts) {
+  if (ts === null || ts === undefined) return "–";
+  return new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false });
+}
+
+async function runTrace(sampleId) {
+  const runId = $("traceRun").value.trim();
+  const roundNo = parseInt($("traceRound").value, 10);
+  if (!runId) return toast("请先创建或载入轮次，或手动填写任务号", "err");
+  if (!(roundNo >= 0)) return toast("轮次须为 ≥ 0 的整数", "err");
+  if (sampleId === undefined || sampleId === null || isNaN(sampleId)) {
+    return toast("请输入要追溯的样本编号", "err");
+  }
+  $("traceSample").value = sampleId;
+  const tbody = $("traceTable").querySelector("tbody");
+  tbody.innerHTML = "";
+  try {
+    const body = await api(
+      `/api/runs/${encodeURIComponent(runId)}/trace?round_no=${roundNo}&sample_id=${sampleId}`
+    );
+    $("traceEmpty").style.display = body.records.length ? "none" : "block";
+    $("traceEmpty").textContent = body.records.length
+      ? ""
+      : `样本 ${sampleId} 在第 ${roundNo} 轮暂无记录（仅覆盖功能启用后完成整步确认的步；部分确认与补位不留痕）。`;
+    for (const rec of body.records) {
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        `<td class="mono">step ${rec.step}</td>` +
+        `<td class="mono">${rec.generation}</td>` +
+        `<td class="mono">${rec.process_count} 进程</td>` +
+        `<td class="mono">rank ${rec.rank}</td>` +
+        `<td class="mono muted">${fmtTime(rec.confirmed_at)}</td>`;
+      tbody.appendChild(tr);
+    }
+    if (body.records.length) {
+      toast(`样本 ${sampleId} 命中 ${body.records.length} 条整步确认记录`, "ok");
+    }
+  } catch (e) {
+    $("traceEmpty").style.display = "block";
+    $("traceEmpty").textContent = `查询失败：${e.message}`;
+    toast(e.message, "err");
+  }
+}
+
+$("traceBtn").addEventListener("click", () =>
+  runTrace(parseInt($("traceSample").value, 10))
+);
+$("traceSample").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") runTrace(parseInt($("traceSample").value, 10));
+});
+$("orderTable").addEventListener("click", (e) => {
+  const cell = e.target.closest(".clickable-id");
+  if (cell) runTrace(parseInt(cell.dataset.sample, 10));
+});
 
 syncCountOptions(8);
 </script>
