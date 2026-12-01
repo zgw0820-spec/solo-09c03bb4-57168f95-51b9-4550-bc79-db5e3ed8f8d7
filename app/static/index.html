@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>GradientSync 采样调度台</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #141a2e;
+    --panel-2: #1b2340;
+    --line: #2a3457;
+    --text: #e6ebff;
+    --muted: #8b96bd;
+    --accent: #6c8cff;
+    --ok: #3ddc97;
+    --warn: #ffcc66;
+    --bad: #ff6b81;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: radial-gradient(1200px 600px at 20% -10%, #1b2550, var(--bg));
+    color: var(--text); font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    min-height: 100vh;
+  }
+  header { padding: 24px 32px 8px; }
+  h1 { margin: 0; font-size: 22px; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  main { padding: 16px 32px 48px; display: grid; gap: 18px; grid-template-columns: 340px 1fr; align-items: start; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  .card h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin: 0 0 14px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 6px; }
+  input, select {
+    width: 100%; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--line);
+    background: var(--panel-2); color: var(--text); font-family: var(--mono); font-size: 14px;
+  }
+  input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button {
+    cursor: pointer; border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+    padding: 9px 14px; border-radius: 9px; font-size: 13px; font-weight: 600;
+    transition: transform .06s ease, background .15s ease;
+  }
+  button:hover:not(:disabled) { background: #24305a; }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: linear-gradient(180deg, #6c8cff, #4f6fe8); border-color: #4f6fe8; }
+  button.primary:hover:not(:disabled) { background: linear-gradient(180deg, #7d9aff, #5a79f0); }
+  button.danger { border-color: #5a2333; color: #ffb6c1; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .row > * { flex: 1; min-width: 0; }
+  .hint { font-size: 11.5px; color: var(--muted); margin-top: 6px; line-height: 1.5; }
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px; }
+  @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+  .kpi { background: var(--panel-2); border: 1px solid var(--line); border-radius: 11px; padding: 12px 14px; }
+  .kpi .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .8px; }
+  .kpi .v { font-family: var(--mono); font-size: 19px; margin-top: 4px; }
+  .bar { height: 9px; border-radius: 999px; background: #0e1428; border: 1px solid var(--line); overflow: hidden; margin-top: 12px; }
+  .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #4f6fe8, #3ddc97); transition: width .35s ease; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .7px; }
+  tr.step-head td { background: #172040; font-family: var(--mono); font-size: 12px; color: #b9c6ff; }
+  td.samples { font-family: var(--mono); word-break: break-word; line-height: 1.6; }
+  .pad { color: var(--warn); background: #3a2f14; border-radius: 4px; padding: 0 4px; }
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; letter-spacing: .4px; }
+  .tag.done { background: #123a2c; color: var(--ok); }
+  .tag.next { background: #2b3568; color: #adbfff; }
+  .tag.wait { background: #2a2f45; color: var(--muted); }
+  .tag.pad { background: #3a2f14; color: var(--warn); }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; max-width: 380px; padding: 12px 16px;
+    border-radius: 11px; background: #1d2748; border: 1px solid var(--line); font-size: 13px;
+    box-shadow: 0 12px 32px rgba(0,0,0,.45); opacity: 0; transform: translateY(10px);
+    transition: all .22s ease; pointer-events: none; z-index: 50;
+  }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.ok { border-color: #1f5f47; }
+  .toast.err { border-color: #6a2433; }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); }
+  .scroll { max-height: 460px; overflow: auto; border-radius: 10px; border: 1px solid var(--line); }
+  .scroll table th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
+  .flex { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+  .empty { padding: 26px; text-align: center; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>GradientSync · 多卡采样调度台</h1>
+  <div class="sub">整轮样本编号按种子打乱且全局唯一 · 进程数整除全局批大小 · 切分后从首个未确认批次接续</div>
+</header>
+<main>
+  <!-- ---------------- left: controls ---------------- -->
+  <section class="card">
+    <h2>新建一轮采样</h2>
+    <label for="total">样本总数</label>
+    <input id="total" type="number" min="1" value="53" />
+    <label for="seed">种子</label>
+    <input id="seed" type="number" min="0" value="20261201" />
+    <label for="gb">全局批大小</label>
+    <input id="gb" type="number" min="1" value="8" />
+    <label for="pc">进程数（须整除全局批大小）</label>
+    <select id="pc"></select>
+    <div class="hint" id="pcHint">切换此处的进程数会立即生效，进度保持不变。</div>
+    <div class="row" style="margin-top:16px">
+      <button class="primary" id="createBtn">创建 / 载入轮次</button>
+    </div>
+    <div class="hint">创建后会持久化整轮顺序；切换进程数不会重算编号，只重切分片。</div>
+
+    <h2 style="margin-top:24px">演示工具</h2>
+    <div class="row">
+      <button id="prefetchBtn" disabled>预取下一批</button>
+      <button id="ackBtn" disabled>确认当前批</button>
+    </div>
+    <div class="hint">
+      “预取”拉取各 rank 的样本编号；“确认”让所有 rank 按顺序提交。末批补位编号不计入训练。
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="nextRoundBtn" disabled>下一轮</button>
+      <button class="danger" id="resetBtn" disabled>重置进度</button>
+    </div>
+  </section>
+
+  <!-- ---------------- right: dashboard ---------------- -->
+  <section style="display:grid; gap:18px">
+    <div class="card">
+      <div class="flex">
+        <h2 style="margin:0">当前轮次</h2>
+        <span class="mono muted" id="runLabel">尚未载入轮次</span>
+      </div>
+      <div class="kpis" style="margin-top:14px">
+        <div class="kpi"><div class="k">已确认步</div><div class="v" id="kConfirmed">–</div></div>
+        <div class="kpi"><div class="k">总步数</div><div class="v" id="kSteps">–</div></div>
+        <div class="kpi"><div class="k">每 rank 批大小</div><div class="v" id="kRankBatch">–</div></div>
+        <div class="kpi"><div class="k">末批补位</div><div class="v" id="kPadding">–</div></div>
+      </div>
+      <div class="bar"><i id="progressBar"></i></div>
+      <div class="flex" style="margin-top:10px">
+        <span class="muted" id="progressText">进度 0%</span>
+        <span class="muted mono" id="digestText">–</span>
+      </div>
+      <div class="hint" id="switchNote"></div>
+    </div>
+
+    <div class="card">
+      <div class="flex">
+        <h2 style="margin:0">各 rank 样本编号（预取计划）</h2>
+        <div class="legend">
+          <span><i class="dot" style="background:var(--ok)"></i>已确认</span>
+          <span><i class="dot" style="background:#adbfff"></i>下一批</span>
+          <span><i class="dot" style="background:var(--muted)"></i>待处理</span>
+          <span><span class="pad">–</span> 补位 / 不参与</span>
+        </div>
+      </div>
+      <div class="scroll" style="margin-top:12px">
+        <table id="planTable">
+          <thead><tr><th>步 / rank</th><th>槽位</th><th>样本编号</th><th>状态</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="empty" id="planEmpty">创建或载入轮次后显示预取计划。</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>整轮编号预览（按种子打乱）</h2>
+      <div class="hint" id="orderMeta">–</div>
+      <div class="scroll" style="margin-top:10px; max-height:220px">
+        <table id="orderTable">
+          <thead><tr><th style="width:80px">位置</th><th>样本编号</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let current = null;      // last run payload
+let lastPlan = null;     // last /plan payload
+let prefetched = null;   // prefetch snapshot for the next step
+
+const fmt = (v) => (v === null || v === undefined ? "–" : v);
+const padCell = (v) => (v === null ? '<span class="pad">补位</span>' : v);
+
+function toast(msg, kind = "") {
+  const el = $("toast");
+  el.className = "toast show " + kind;
+  el.textContent = msg;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => (el.className = "toast " + kind), 3200);
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  let body = null;
+  try { body = await res.json(); } catch { /* empty */ }
+  if (!res.ok) {
+    const err = new Error((body && (body.error || body.detail)) || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.body = body;
+    throw err;
+  }
+  return body;
+}
+
+function validCounts(gb) {
+  const out = [];
+  for (let i = 1; i <= gb; i++) if (gb % i === 0) out.push(i);
+  return out;
+}
+
+function syncCountOptions(keep) {
+  const gb = Math.max(1, parseInt($("gb").value || "1", 10));
+  const counts = validCounts(gb);
+  const sel = $("pc");
+  const prev = keep ?? parseInt(sel.value || "1", 10);
+  sel.innerHTML = "";
+  counts.forEach((c) => {
+    const o = document.createElement("option");
+    const divides = gb % c === 0;
+    o.value = c;
+    o.textContent = divides ? String(c) : `${c}（不整除）`;
+    o.disabled = !divides;
+    sel.appendChild(o);
+  });
+  sel.value = counts.includes(prev) ? prev : counts[counts.length - 1];
+  $("pcHint").textContent = `全局批大小 ${gb} 可用的进程数：${counts.join(", ")}`;
+}
+
+$("gb").addEventListener("input", () => syncCountOptions());
+
+async function refresh() {
+  if (!current) return;
+  current = await api(`/api/runs/${current.run_id}`);
+  renderRun();
+  await loadPlan();
+  await loadOrder();
+}
+
+function renderRun() {
+  const r = current;
+  $("runLabel").textContent = `run ${r.run_id} · 第 ${r.current_round} 轮 · gen ${r.generation}`;
+  $("kConfirmed").textContent = `${r.confirmed_steps} / ${r.steps_total}`;
+  $("kSteps").textContent = r.steps_total;
+  $("kRankBatch").textContent = r.rank_batch_size;
+  $("kPadding").textContent = r.total_padding;
+  $("progressBar").style.width = `${(r.progress * 100).toFixed(1)}%`;
+  $("progressText").textContent =
+    `进度 ${(r.progress * 100).toFixed(1)}% · 下一批 ${fmt(r.next_step)} · 进程数 ${r.process_count}`;
+  $("digestText").textContent = `order sha256 ${r.order_digest.slice(0, 16)}…`;
+  $("switchNote").textContent =
+    `当前进程数 ${r.process_count}，每 rank 每批 ${r.rank_batch_size} 条；可切换为 ${r.valid_process_counts.join(" / ")}。` +
+    (r.total_padding ? ` 末批 ${r.total_padding} 个补位槽位不参与训练。` : " 本轮无补位。");
+  $("pc").value = r.process_count;
+
+  $("prefetchBtn").disabled = r.round_complete;
+  $("ackBtn").disabled = r.round_complete;
+  $("nextRoundBtn").disabled = !r.round_complete;
+  $("resetBtn").disabled = false;
+}
+
+async function loadPlan() {
+  const gb = current.global_batch;
+  const total = current.total_samples;
+  const steps = current.steps_total;
+  const start = current.confirmed_steps;
+  const num = Math.min(6, steps - start) || 1;
+  lastPlan = await api(`/api/runs/${current.run_id}/plan?start_step=${start}&num_steps=${num}`);
+  renderPlan();
+}
+
+function renderPlan() {
+  const p = lastPlan;
+  const tbody = $("planTable").querySelector("tbody");
+  tbody.innerHTML = "";
+  $("planEmpty").style.display = p.steps.length ? "none" : "block";
+  if (!p.steps.length) return;
+
+  for (const step of p.steps) {
+    const head = document.createElement("tr");
+    head.className = "step-head";
+    const tag = step.confirmed
+      ? '<span class="tag done">已确认</span>'
+      : step.step === p.confirmed_steps
+      ? '<span class="tag next">下一批</span>'
+      : '<span class="tag wait">待处理</span>';
+    const padNote = step.padding_slots
+      ? ` <span class="tag pad">补位 ${step.padding_slots}</span>`
+      : "";
+    head.innerHTML = `<td colspan="4">step ${step.step} · 全局槽位 [${step.global_slot_start}..${step.global_slot_start + p.global_batch - 1}] ${tag}${padNote}</td>`;
+    tbody.appendChild(head);
+
+    for (const rk of step.ranks) {
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        `<td class="mono">rank ${rk.rank}</td>` +
+        `<td class="mono muted">[${rk.slot_start}..${rk.slot_start + p.rank_batch_size - 1}]</td>` +
+        `<td class="samples">${rk.samples.map(padCell).join(", ")}</td>` +
+        `<td>${rk.padding_slots ? '<span class="tag pad">含补位</span>' : '<span class="tag wait">训练</span>'}</td>`;
+      tbody.appendChild(tr);
+    }
+  }
+}
+
+async function loadOrder() {
+  const o = await api(`/api/runs/${current.run_id}/order?offset=0&limit=256`);
+  const tbody = $("orderTable").querySelector("tbody");
+  tbody.innerHTML = "";
+  o.samples.forEach((v, i) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="mono muted">${i}</td><td class="mono">${v}</td>`;
+    tbody.appendChild(tr);
+  });
+  $("orderMeta").textContent =
+    `共 ${o.size} 个编号，每轮各出现一次 · sha256 ${o.order_digest.slice(0, 24)}…` +
+    (o.size > o.samples.length ? `（仅显示前 ${o.samples.length} 个）` : "");
+}
+
+async function createRun() {
+  const total = parseInt($("total").value, 10);
+  const seed = parseInt($("seed").value, 10);
+  const gb = parseInt($("gb").value, 10);
+  const pc = parseInt($("pc").value, 10);
+  if (!(total >= 1)) return toast("样本总数须 ≥ 1", "err");
+  if (!(seed >= 0)) return toast("种子须为 ≥ 0 的整数", "err");
+  if (!(gb >= 1)) return toast("全局批大小须 ≥ 1", "err");
+  if (gb % pc !== 0) return toast(`进程数 ${pc} 不能整除全局批大小 ${gb}`, "err");
+  try {
+    current = await api("/api/runs", {
+      method: "POST",
+      body: JSON.stringify({ total_samples: total, seed, global_batch: gb, process_count: pc }),
+    });
+    prefetched = null;
+    renderRun();
+    await loadPlan();
+    await loadOrder();
+    toast(`已创建 run ${current.run_id}`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function prefetch() {
+  if (!current) return;
+  try {
+    const step = current.next_step;
+    const plan = await api(`/api/runs/${current.run_id}/plan?start_step=${step}&num_steps=1`);
+    prefetched = { step, plan: plan.steps[0], generation: current.generation };
+    lastPlan = plan;
+    renderPlan();
+    toast(`已预取 step ${step}（${current.process_count} 个 rank）`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function ackStep() {
+  if (!current) return;
+  const step = current.next_step;
+  if (step === null) return toast("本轮已全部确认", "err");
+  const gen = current.generation;
+  const pc = current.process_count;
+  try {
+    // Confirm exactly what is displayed: fetch the plan for this step unless
+    // the prefetch already covers it, then replay every rank in order.
+    let plan = prefetched && prefetched.step === step ? prefetched.plan : null;
+    if (!plan) {
+      const body = await api(`/api/runs/${current.run_id}/plan?start_step=${step}&num_steps=1`);
+      plan = body.steps[0];
+    }
+    for (const rk of plan.ranks) {
+      await api(`/api/runs/${current.run_id}/confirm`, {
+        method: "POST",
+        body: JSON.stringify({
+          generation: gen, process_count: pc, step, rank: rk.rank,
+          samples: rk.samples,
+        }),
+      });
+    }
+    await refresh();
+    prefetched = null;
+    toast(`step ${step} 已被全部 rank 确认，进度推进`, "ok");
+  } catch (e) {
+    // A stale-group rejection is expected after switching; surface it plainly.
+    if (e.body && e.body.reason === "stale_generation") {
+      toast("该确认来自已被替换的进程组，已拒绝；进度保持不变", "err");
+    } else {
+      toast(e.message, "err");
+    }
+    await refresh().catch(() => {});
+  }
+}
+
+async function switchProcess() {
+  if (!current) return;
+  const pc = parseInt($("pc").value, 10);
+  if (pc === current.process_count) return toast("进程数未变化");
+  try {
+    const before = current.confirmed_steps;
+    current = await api(`/api/runs/${current.run_id}/switch`, {
+      method: "POST",
+      body: JSON.stringify({ process_count: pc, generation: current.generation }),
+    });
+    renderRun();
+    await loadPlan();
+    toast(`已切换到 ${pc} 进程，从 step ${current.confirmed_steps} 接续`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function nextRound() {
+  try {
+    current = await api(`/api/runs/${current.run_id}/next-round`, { method: "POST" });
+    renderRun();
+    await loadPlan();
+    await loadOrder();
+    toast(`已进入第 ${current.current_round} 轮`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function resetRun() {
+  try {
+    current = await api(`/api/runs/${current.run_id}/reset`, { method: "POST" });
+    renderRun();
+    await loadPlan();
+    toast("已重置进度到 step 0", "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+// Switching the process count applies immediately once a run is loaded.
+$("pc").addEventListener("change", () => {
+  if (current && parseInt($("pc").value, 10) !== current.process_count) switchProcess();
+});
+$("createBtn").addEventListener("click", createRun);
+$("prefetchBtn").addEventListener("click", prefetch);
+$("ackBtn").addEventListener("click", ackStep);
+$("nextRoundBtn").addEventListener("click", nextRound);
+$("resetBtn").addEventListener("click", resetRun);
+
+syncCountOptions(8);
+</script>
+</body>
+</html>

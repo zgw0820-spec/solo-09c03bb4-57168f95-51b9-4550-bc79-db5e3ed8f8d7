@@ -1,0 +1,15 @@
+services:
+  sampler:
+    build: .
+    image: gradientsync-sampler:local
+    container_name: gsb-sampler
+    ports:
+      - "8000:8000"
+    environment:
+      GSB_DB_PATH: /data/scheduler.db
+    volumes:
+      - sampler-data:/data
+    restart: unless-stopped
+
+volumes:
+  sampler-data:
